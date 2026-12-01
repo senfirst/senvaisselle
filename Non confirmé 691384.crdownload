@@ -1,0 +1,130 @@
+const express=require('express'),Database=require('better-sqlite3'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken'),helmet=require('helmet'),rate=require('express-rate-limit'),crypto=require('crypto'),fs=require('fs');
+const SECRET=process.env.JWT_SECRET,PROD=process.env.NODE_ENV==='production';
+if(!SECRET||SECRET.length<24){console.error('JWT_SECRET (24+ car.) requis');process.exit(1)}
+const db=new Database(process.env.DB||'data.db');db.pragma('journal_mode=WAL');db.pragma('foreign_keys=ON');
+db.exec(fs.readFileSync(__dirname+'/schema.sql','utf8'));
+const S=k=>db.prepare('select value from settings where key=?').get(k)?.value;
+const log=(u,a,d)=>db.prepare('insert into audit(user_id,action,data) values(?,?,?)').run(u,a,JSON.stringify(d||{}));
+const notify=(u,b)=>db.prepare('insert into notifications(user_id,body) values(?,?)').run(u,b);
+if(process.env.ADMIN_PHONE&&!db.prepare("select 1 from users where role='admin'").get())
+ db.prepare("insert into users(role,phone,name,pass,phone_verified) values('admin',?,'Admin',?,1)").run(process.env.ADMIN_PHONE,bcrypt.hashSync(process.env.ADMIN_PASSWORD||'',12));
+const sendSms=async(phone,txt)=>{ if(!PROD)return console.log('[SMS dev]',phone,txt); /* TODO: brancher un fournisseur SMS (Orange SMS API, Twilio...) */ throw new Error('Fournisseur SMS non configuré')};
+const A=f=>(q,s)=>Promise.resolve().then(()=>f(q,s)).catch(e=>s.status(400).json({error:e.message}));
+const auth=(...roles)=>(q,s,n)=>{try{const t=jwt.verify((q.headers.authorization||'').slice(7),SECRET);const u=db.prepare('select * from users where id=?').get(t.id);if(!u||u.status!=='active')throw 0;if(roles.length&&!roles.includes(u.role))return s.status(403).json({error:'Accès refusé'});db.prepare("update users set last_seen=datetime('now') where id=?").run(u.id);q.u=u;n()}catch{s.status(401).json({error:'Non connecté'})}};
+const need=(c,m)=>{if(!c)throw new Error(m)};
+const eff="(case when p.plan_expires>datetime('now') then p.plan else 'free' end)";
+
+// ---- Paiements : une transaction n'est "confirmée" QUE par webhook signé (ou simulation hors production)
+function confirm(id,ext){db.transaction(()=>{const p=db.prepare("select * from payments where id=? and status='pending'").get(id);if(!p)return;
+ db.prepare("update payments set status='confirmed',confirmed_at=datetime('now'),external_ref=coalesce(?,external_ref) where id=?").run(ext||null,id);
+ if(p.kind==='booking'){const b=db.prepare('select * from bookings where id=?').get(p.ref),c=Math.round(b.price*Number(S('commission_rate'))/100);
+  db.prepare("update bookings set status='paid',commission=?,paid_at=datetime('now') where id=?").run(c,b.id);notify(b.provider_id,`Paiement reçu pour la réservation #${b.id}`);notify(b.client_id,`Paiement confirmé (#${b.id})`)}
+ else if(p.kind==='subscription'){const cur=db.prepare('select plan_expires from providers where user_id=?').get(p.user_id).plan_expires;
+  db.prepare("update providers set plan=?,plan_expires=datetime(max(coalesce(plan_expires,datetime('now')),datetime('now')),'+30 days') where user_id=?").run(p.ref,p.user_id);notify(p.user_id,`Abonnement ${p.ref} activé`)}
+ else if(p.kind==='sponsor'){db.prepare("update providers set sponsored_until=datetime(max(coalesce(sponsored_until,datetime('now')),datetime('now')),'+7 days') where user_id=?").run(p.user_id);notify(p.user_id,'Mise en avant activée (7 jours)')}
+ log(p.user_id,'payment_confirmed',{id})})()}
+async function checkout(p,method){
+ if(method==='wave'&&process.env.WAVE_API_KEY){const r=await fetch('https://api.wave.com/v1/checkout/sessions',{method:'POST',headers:{Authorization:'Bearer '+process.env.WAVE_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({amount:String(p.amount),currency:'XOF',client_reference:String(p.id),success_url:process.env.PUBLIC_URL+'/#paid',error_url:process.env.PUBLIC_URL+'/#error'})});
+  const j=await r.json();need(r.ok,'Wave indisponible');db.prepare('update payments set external_ref=? where id=?').run(j.id,p.id);return j.wave_launch_url}
+ need(!PROD,'Moyen de paiement non configuré (Wave/Orange Money : voir README)');return '/api/dev/confirm/'+p.id}
+
+const app=express();app.set('trust proxy',1);
+app.use(helmet({contentSecurityPolicy:{useDefaults:true,directives:{'script-src':["'self'","'unsafe-inline'"]}}}));
+app.post('/api/webhooks/wave',express.raw({type:'*/*'}),(q,s)=>{try{const h=Object.fromEntries((q.headers['wave-signature']||'').split(',').map(x=>x.split('=')));
+ const mac=crypto.createHmac('sha256',process.env.WAVE_WEBHOOK_SECRET||'x').update((h.t||'')+q.body.toString()).digest('hex');
+ if(!process.env.WAVE_WEBHOOK_SECRET||!h.v1||h.v1.length!==mac.length||!crypto.timingSafeEqual(Buffer.from(h.v1),Buffer.from(mac)))return s.sendStatus(401);
+ const j=JSON.parse(q.body),d=j.data||{};const p=db.prepare('select * from payments where id=?').get(Number(d.client_reference));
+ if(j.type==='checkout.session.completed'&&d.payment_status==='succeeded'&&p&&String(p.amount)===String(d.amount)&&p.external_ref===d.id)confirm(p.id);s.sendStatus(200)}catch{s.sendStatus(400)}});
+app.use(express.json({limit:'50kb'}),express.static(__dirname+'/public'));
+app.use('/api/',rate({windowMs:60000,limit:150}));
+const strict=rate({windowMs:15*60000,limit:20});
+
+// ---- Comptes
+app.post('/api/register',strict,A((q,s)=>{const{role,phone,name,password}=q.body;
+ need(['client','provider'].includes(role),'Rôle invalide');need(/^\+221(7[05678])\d{7}$/.test(phone||''),'Numéro sénégalais invalide (+221 7X XXX XX XX)');
+ need((name||'').trim().length>1,'Nom requis');need((password||'').length>=8,'Mot de passe : 8 caractères minimum');
+ need(!db.prepare('select 1 from users where phone=?').get(phone),'Numéro déjà utilisé');
+ const otp=String(crypto.randomInt(100000,999999));
+ const id=db.prepare("insert into users(role,phone,name,pass,otp,otp_exp) values(?,?,?,?,?,datetime('now','+10 minutes'))").run(role,phone,name.trim(),bcrypt.hashSync(password,12),bcrypt.hashSync(otp,8)).lastInsertRowid;
+ if(role==='provider')db.prepare('insert into providers(user_id) values(?)').run(id);
+ return sendSms(phone,`Votre code : ${otp}`).then(()=>s.json({ok:true}))}));
+app.post('/api/verify-phone',strict,A((q,s)=>{const u=db.prepare('select * from users where phone=?').get(q.body.phone);
+ need(u&&u.otp&&u.otp_exp>new Date().toISOString().replace('T',' ').slice(0,19)&&bcrypt.compareSync(String(q.body.code),u.otp),'Code invalide ou expiré');
+ db.prepare('update users set phone_verified=1,otp=null where id=?').run(u.id);s.json({ok:true})}));
+app.post('/api/login',strict,A((q,s)=>{const u=db.prepare('select * from users where phone=?').get(q.body.phone);
+ need(u&&bcrypt.compareSync(q.body.password||'',u.pass),'Identifiants incorrects');need(u.status==='active','Compte suspendu');
+ s.json({token:jwt.sign({id:u.id},SECRET,{expiresIn:'7d'})})}));
+app.get('/api/me',auth(),A((q,s)=>{const{pass,otp,...u}=q.u;const p=u.role==='provider'?db.prepare('select * from providers where user_id=?').get(u.id):null;
+ const rev=p&&db.prepare("select coalesce(sum(price-commission),0) v from bookings where provider_id=? and status in('paid','done')").get(u.id).v;
+ s.json({...u,profile:p,revenue:rev,availability:p?db.prepare('select weekday,start_t,end_t from availability where provider_id=?').all(u.id):[]})}));
+app.put('/api/me/profile',auth('provider'),A((q,s)=>{const b=q.body;need(Number(b.age)>=18,'Âge minimum : 18 ans');need(Number(b.rate_hour)>0,'Tarif horaire requis');
+ db.prepare('update providers set bio=?,age=?,city=?,districts=?,services=?,rate_hour=? where user_id=?').run(String(b.bio||'').slice(0,800),b.age,b.city,b.districts,b.services,Math.round(b.rate_hour),q.u.id);
+ db.prepare('delete from availability where provider_id=?').run(q.u.id);
+ for(const a of(b.availability||[]))db.prepare('insert into availability(provider_id,weekday,start_t,end_t) values(?,?,?,?)').run(q.u.id,a.weekday,a.start_t,a.end_t);s.json({ok:true})}));
+
+// ---- Recherche
+app.get('/api/providers',A((q,s)=>{const{city='',district='',service=''}=q.query;
+ s.json(db.prepare(`select p.user_id id,u.name,p.city,p.districts,p.services,p.rate_hour,p.bio,${eff} plan,(p.sponsored_until>datetime('now')) sponsored,
+ (select round(avg(stars),1) from reviews where provider_id=p.user_id) rating,(select count(*) from reviews where provider_id=p.user_id) nreviews
+ from providers p join users u on u.id=p.user_id where p.validated=1 and u.status='active' and u.phone_verified=1 and p.rate_hour>0
+ and (?1='' or p.city=?1) and (?2='' or p.districts like '%'||?2||'%') and (?3='' or p.services like '%'||?3||'%')
+ order by sponsored desc,case ${eff} when 'premium' then 2 when 'standard' then 1 else 0 end desc,rating desc limit 50`).all(city,district,service))}));
+app.get('/api/providers/:id',A((q,s)=>{const id=Number(q.params.id);const p=db.prepare(`select p.user_id id,u.name,p.city,p.districts,p.services,p.rate_hour,p.bio,${eff} plan from providers p join users u on u.id=p.user_id where p.user_id=? and p.validated=1 and u.status='active'`).get(id);need(p,'Introuvable');
+ db.prepare('update providers set views=views+1 where user_id=?').run(id);
+ s.json({...p,availability:db.prepare('select weekday,start_t,end_t from availability where provider_id=?').all(id),reviews:db.prepare('select r.stars,r.comment,r.created_at,u.name from reviews r join users u on u.id=r.client_id where provider_id=? order by r.id desc limit 20').all(id)})}));
+
+// ---- Réservations
+app.post('/api/bookings',auth('client'),A((q,s)=>{need(q.u.phone_verified,'Vérifiez votre téléphone');const b=q.body,h=Number(b.hours);
+ need(h>=1&&h<=10&&/^\d{4}-\d\d-\d\d$/.test(b.date)&&/^\d\d:\d\d$/.test(b.time)&&(b.address||'').length>4&&b.service,'Formulaire incomplet');
+ need(b.date>=new Date().toISOString().slice(0,10),'Date passée');
+ const p=db.prepare('select * from providers where user_id=? and validated=1').get(b.provider_id);need(p,'Prestataire indisponible');
+ const av=db.prepare('select * from availability where provider_id=?').all(p.user_id),wd=new Date(b.date+'T12:00').getDay();
+ need(!av.length||av.some(a=>a.weekday===wd&&a.start_t<=b.time&&a.end_t>=b.time),'Prestataire non disponible à ce créneau');
+ need(!db.prepare("select 1 from bookings where provider_id=? and date=? and time=? and status in('accepted','paid')").get(p.user_id,b.date,b.time),'Créneau déjà pris');
+ const id=db.prepare('insert into bookings(client_id,provider_id,service,date,time,hours,address,price) values(?,?,?,?,?,?,?,?)').run(q.u.id,p.user_id,b.service,b.date,b.time,h,b.address,p.rate_hour*h).lastInsertRowid;
+ notify(p.user_id,`Nouvelle demande de réservation #${id}`);s.json({id})}));
+app.get('/api/bookings',auth('client','provider'),A((q,s)=>s.json(db.prepare(`select b.*,c.name client,pr.name provider from bookings b join users c on c.id=b.client_id join users pr on pr.id=b.provider_id where ${q.u.role==='client'?'client_id':'provider_id'}=? order by b.id desc`).all(q.u.id))));
+app.patch('/api/bookings/:id',auth('client','provider'),A((q,s)=>{const b=db.prepare('select * from bookings where id=?').get(q.params.id);
+ need(b&&(b.client_id===q.u.id||b.provider_id===q.u.id),'Introuvable');const a=q.body.action,pr=q.u.role==='provider',t={accept:[pr,'pending','accepted'],refuse:[pr,'pending','refused'],complete:[pr,'paid','done'],cancel:[!pr,'pending|accepted','cancelled']}[a];
+ need(t&&t[0]&&t[1].split('|').includes(b.status),'Action impossible');db.prepare('update bookings set status=? where id=?').run(t[2],b.id);
+ notify(pr?b.client_id:b.provider_id,`Réservation #${b.id} : ${t[2]}`);if(a==='complete')notify(b.client_id,`Laissez un avis pour #${b.id}`);s.json({ok:true})}));
+app.post('/api/pay',auth('client','provider'),A(async(q,s)=>{const{kind,ref,method}=q.body;let amount;
+ if(kind==='booking'){const b=db.prepare('select * from bookings where id=? and client_id=? and status=?').get(ref,q.u.id,'accepted');need(b,'Réservation non payable');amount=b.price}
+ else if(kind==='subscription'&&q.u.role==='provider'&&['standard','premium'].includes(ref))amount=Number(S('price_'+ref));
+ else if(kind==='sponsor'&&q.u.role==='provider')amount=Number(S('price_sponsor_week'));else throw new Error('Paiement invalide');
+ const id=db.prepare('insert into payments(user_id,kind,ref,amount,method) values(?,?,?,?,?)').run(q.u.id,kind,String(ref||''),amount,method).lastInsertRowid;
+ s.json({payment_id:id,amount,url:await checkout({id,amount},method)})}));
+app.get('/api/dev/confirm/:id',auth(),(q,s)=>{if(PROD)return s.sendStatus(404);confirm(Number(q.params.id));s.redirect('/#paid')});
+app.get('/api/payments',auth(),A((q,s)=>s.json(db.prepare('select id,kind,ref,amount,method,status,created_at,confirmed_at from payments where user_id=? order by id desc').all(q.u.id))));
+app.get('/api/payments/:id/receipt',auth(),A((q,s)=>{const p=db.prepare("select * from payments where id=? and status in('confirmed','refunded') and (user_id=? or ?='admin')").get(q.params.id,q.u.id,q.u.role);need(p,'Reçu indisponible');s.json({recu:`REC-${String(p.id).padStart(6,'0')}`,...p,devise:'FCFA'})}));
+
+// ---- Messagerie, notifications, avis, signalements
+app.post('/api/messages',auth('client','provider'),A((q,s)=>{const to=db.prepare('select role from users where id=? and status=?').get(q.body.to,'active');need(to&&to.role!==q.u.role&&(q.body.body||'').trim(),'Message invalide');
+ db.prepare('insert into messages(from_id,to_id,body) values(?,?,?)').run(q.u.id,q.body.to,q.body.body.slice(0,1000));notify(q.body.to,'Nouveau message');s.json({ok:true})}));
+app.get('/api/messages/:with',auth(),A((q,s)=>s.json(db.prepare('select * from messages where (from_id=?1 and to_id=?2) or (from_id=?2 and to_id=?1) order by id').all(q.u.id,q.params.with))));
+app.get('/api/notifications',auth(),A((q,s)=>{const n=db.prepare('select * from notifications where user_id=? order by id desc limit 50').all(q.u.id);db.prepare('update notifications set read=1 where user_id=?').run(q.u.id);s.json(n)}));
+app.post('/api/reviews',auth('client'),A((q,s)=>{const b=db.prepare("select * from bookings where id=? and client_id=? and status='done'").get(q.body.booking_id,q.u.id);need(b,'Avis possible uniquement après une prestation terminée');
+ need(!db.prepare('select 1 from reviews where booking_id=?').get(b.id),'Avis déjà laissé');db.prepare('insert into reviews(booking_id,provider_id,client_id,stars,comment) values(?,?,?,?,?)').run(b.id,b.provider_id,q.u.id,Number(q.body.stars),String(q.body.comment||'').slice(0,500));notify(b.provider_id,'Nouvelle évaluation reçue');s.json({ok:true})}));
+app.post('/api/reports',auth(),A((q,s)=>{need((q.body.reason||'').length>3,'Motif requis');db.prepare('insert into reports(reporter_id,target_id,reason) values(?,?,?)').run(q.u.id,q.body.target_id,q.body.reason.slice(0,500));s.json({ok:true})}));
+
+// ---- Administration
+const adm=auth('admin');
+app.get('/api/admin/stats',adm,A((q,s)=>{const n=x=>db.prepare(x).get().n,rev=d=>({abonnements:db.prepare(`select coalesce(sum(amount),0) n from payments where status='confirmed' and kind!='booking' and confirmed_at>=${d}`).get().n,commissions:db.prepare(`select coalesce(sum(commission),0) n from bookings where status in('paid','done') and paid_at>=${d}`).get().n});
+ s.json({prestataires:n("select count(*) n from users where role='provider'"),clients:n("select count(*) n from users where role='client'"),en_ligne:n("select count(*) n from users where last_seen>datetime('now','-5 minutes')"),reservations:n('select count(*) n from bookings'),signalements_ouverts:n("select count(*) n from reports where status='open'"),
+ revenus:{jour:rev("date('now')"),mois:rev("strftime('%Y-%m-01','now')"),annee:rev("strftime('%Y-01-01','now')")},settings:Object.fromEntries(db.prepare('select * from settings').all().map(r=>[r.key,r.value]))})}));
+app.get('/api/admin/users',adm,A((q,s)=>s.json(db.prepare('select u.id,u.role,u.name,u.phone,u.status,u.phone_verified,p.validated,p.plan,p.plan_expires from users u left join providers p on p.user_id=u.id where u.role!=\'admin\' order by u.id desc limit 200').all())));
+app.patch('/api/admin/users/:id',adm,A((q,s)=>{const{status,validated}=q.body;if(status){need(['active','suspended'].includes(status),'?');db.prepare("update users set status=? where id=? and role!='admin'").run(status,q.params.id)}
+ if(validated!==undefined){db.prepare('update providers set validated=? where user_id=?').run(validated?1:0,q.params.id);notify(q.params.id,validated?'Profil validé':'Profil non validé')}log(q.u.id,'admin_user',{id:q.params.id,...q.body});s.json({ok:true})}));
+app.put('/api/admin/settings',adm,A((q,s)=>{for(const[k,v]of Object.entries(q.body)){need(/^(commission_rate|price_standard|price_premium|price_sponsor_week)$/.test(k)&&Number(v)>=0&&(k!=='commission_rate'||v<=100),'Paramètre invalide');db.prepare('insert or replace into settings values(?,?)').run(k,String(Number(v)))}log(q.u.id,'settings',q.body);s.json({ok:true})}));
+app.get('/api/admin/payments',adm,A((q,s)=>s.json(db.prepare('select * from payments order by id desc limit 200').all())));
+app.get('/api/admin/reports',adm,A((q,s)=>s.json(db.prepare('select * from reports order by id desc limit 100').all())));
+app.post('/api/admin/payments/:id/refund',adm,A((q,s)=>{const p=db.prepare("select * from payments where id=? and status='confirmed'").get(q.params.id);need(p,'Non remboursable');
+ db.prepare("update payments set status='refunded' where id=?").run(p.id);if(p.kind==='booking')db.prepare("update bookings set status='cancelled' where id=?").run(p.ref);
+ log(q.u.id,'refund',{id:p.id});s.json({ok:true,note:'Statut enregistré. Effectuez le remboursement réel depuis votre tableau de bord Wave/Orange Money.'})}));
+app.post('/api/admin/broadcast',adm,A((q,s)=>{need((q.body.text||'').trim(),'Texte requis');for(const u of db.prepare("select id from users where status='active'").all())notify(u.id,q.body.text.slice(0,300));s.json({ok:true})}));
+
+// Rappels d'expiration d'abonnement (toutes les heures)
+setInterval(()=>{for(const p of db.prepare("select user_id,plan_expires from providers where plan!='free' and plan_expires between datetime('now') and datetime('now','+3 days')").all())
+ if(!db.prepare("select 1 from notifications where user_id=? and body like 'Abonnement bientôt%' and created_at>datetime('now','-3 days')").get(p.user_id))notify(p.user_id,'Abonnement bientôt expiré : renouvelez-le');
+ for(const p of db.prepare("select user_id from providers where plan!='free' and plan_expires<datetime('now')").all()){db.prepare("update providers set plan='free' where user_id=?").run(p.user_id);notify(p.user_id,'Abonnement expiré')}},3600000);
+app.listen(process.env.PORT||3000,()=>console.log('http://localhost:'+(process.env.PORT||3000)));

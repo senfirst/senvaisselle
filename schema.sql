@@ -1,0 +1,12 @@
+create table if not exists users(id integer primary key,role text not null check(role in('client','provider','admin')),phone text unique not null,name text not null,pass text not null,phone_verified int default 0,otp text,otp_exp text,status text default 'active',last_seen text,created_at text default(datetime('now')));
+create table if not exists providers(user_id integer primary key references users(id),bio text default '',age int,city text default '',districts text default '',services text default '',rate_hour int default 0,plan text default 'free',plan_expires text,sponsored_until text,validated int default 0,views int default 0);
+create table if not exists availability(id integer primary key,provider_id int references users(id),weekday int,start_t text,end_t text);
+create table if not exists bookings(id integer primary key,client_id int references users(id),provider_id int references users(id),service text,date text,time text,hours int,address text,price int,commission int default 0,status text default 'pending',paid_at text,created_at text default(datetime('now')));
+create table if not exists payments(id integer primary key,user_id int references users(id),kind text,ref text,amount int,method text,external_ref text,status text default 'pending',created_at text default(datetime('now')),confirmed_at text);
+create table if not exists messages(id integer primary key,from_id int,to_id int,body text,created_at text default(datetime('now')));
+create table if not exists notifications(id integer primary key,user_id int,body text,read int default 0,created_at text default(datetime('now')));
+create table if not exists reviews(id integer primary key,booking_id int unique references bookings(id),provider_id int,client_id int,stars int check(stars between 1 and 5),comment text,created_at text default(datetime('now')));
+create table if not exists reports(id integer primary key,reporter_id int,target_id int,reason text,status text default 'open',created_at text default(datetime('now')));
+create table if not exists settings(key text primary key,value text);
+create table if not exists audit(id integer primary key,user_id int,action text,data text,created_at text default(datetime('now')));
+insert or ignore into settings values('commission_rate','10'),('price_standard','3000'),('price_premium','5000'),('price_sponsor_week','2000');
